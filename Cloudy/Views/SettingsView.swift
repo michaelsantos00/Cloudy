@@ -162,9 +162,9 @@ struct FolderSettings: View {
                 }
                 Button("Add Folder…") { model.chooseLocation() }
             } header: {
-                Text("Folders Cloudy can manage")
+                Text("Cloud folders")
             } footer: {
-                Text("Add iCloud Drive, plus Desktop or Documents if they are stored in iCloud. A folder that isn’t shown in the menu bar is still managed in the background.")
+                Text("iCloud Drive supports both modes. Synology Drive supports Keep Downloaded. Use Finder for other providers’ availability controls.")
             }
 
             Section("Your choices") {
@@ -182,7 +182,8 @@ struct FolderSettings: View {
                             Text(model.displayPath(path))
                                 .lineLimit(1)
                                 .truncationMode(.middle)
-                            Text(mode.title)
+                            Text(model.provider(for: path).map { $0.supports(mode) } == false
+                                ? "\(mode.title) · Inactive for this provider" : mode.title)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }

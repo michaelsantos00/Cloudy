@@ -56,8 +56,11 @@ actor Enforcer {
         var spaceLeft: Int64?
 
         for (folder, mode) in rules.sorted(by: { $0.key < $1.key }) where mode != .automatic {
-            guard accessible.contains(where: { CloudFiles.path(folder, isWithin: $0) }) else { continue }
             let root = URL(fileURLWithPath: folder, isDirectory: true)
+            let resolved = root.resolvingSymlinksInPath().standardizedFileURL
+            guard let grant = accessible.first(where: { CloudFiles.path(folder, isWithin: $0) }),
+                  CloudFiles.path(resolved.path, isWithin: URL(fileURLWithPath: grant).resolvingSymlinksInPath().standardizedFileURL.path),
+                  CloudFiles.provider(at: resolved)?.supports(mode) == true else { continue }
             guard let enumerator = FileManager.default.enumerator(
                 at: root,
                 includingPropertiesForKeys: Self.walkKeys,
@@ -66,7 +69,7 @@ actor Enforcer {
             ) else { continue }
 
             if mode == .keep, spaceLeft == nil {
-                spaceLeft = (CloudFiles.freeSpace(at: root) ?? .max) - spaceReserve
+                spaceLeft = max(0, (CloudFiles.freeSpace(at: root) ?? 0) - spaceReserve)
             }
             var count = 0
             var bytes: Int64 = 0

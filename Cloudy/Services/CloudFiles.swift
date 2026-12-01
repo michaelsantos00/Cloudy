@@ -1,5 +1,53 @@
 import Foundation
 
+enum CloudProvider: Equatable, Sendable {
+    case iCloud
+    case synology
+    case finder(String)
+
+    static func identify(_ url: URL, home: URL, isUbiquitous: Bool) -> Self? {
+        let library = home.appendingPathComponent("Library")
+        if CloudFiles.path(url.path, isWithin: library.appendingPathComponent("Mobile Documents").path) {
+            return .iCloud
+        }
+        guard isUbiquitous else { return nil }
+        let storage = library.appendingPathComponent("CloudStorage")
+        guard url.path != storage.path else { return nil }
+        if CloudFiles.path(url.path, isWithin: storage.path),
+           let domain = url.pathComponents.dropFirst(storage.pathComponents.count).first {
+            let family = domain.prefix { $0 != "-" }
+            switch family {
+            case "SynologyDrive": return .synology
+            case "OneDrive": return .finder("OneDrive")
+            case "GoogleDrive": return .finder("Google Drive")
+            case "Dropbox": return .finder("Dropbox")
+            default: return .finder("Cloud storage")
+            }
+        }
+        // Desktop and Documents can be presented outside Mobile Documents even when iCloud owns them.
+        for folder in ["Desktop", "Documents"] where CloudFiles.path(url.path, isWithin: home.appendingPathComponent(folder).path) {
+            return .iCloud
+        }
+        return .finder("Cloud storage")
+    }
+
+    var name: String {
+        switch self {
+        case .iCloud: "iCloud Drive"
+        case .synology: "Synology Drive"
+        case .finder(let name): name
+        }
+    }
+
+    func supports(_ mode: SyncMode) -> Bool {
+        switch mode {
+        case .automatic: true
+        case .keep: self == .iCloud || self == .synology
+        case .cloudOnly: self == .iCloud
+        }
+    }
+}
+
 /// File-system helpers. None of these download anything: listing a folder and reading sizes
 /// only touches metadata, so they are safe to run over cloud-only files.
 enum CloudFiles {
@@ -28,9 +76,10 @@ enum CloudFiles {
         isSandboxed && path(url.path, isWithin: NSHomeDirectory())
     }
 
-    static func isInICloud(_ url: URL) -> Bool {
-        if url.path.contains("/Library/Mobile Documents") { return true }
-        return (try? url.resourceValues(forKeys: [.isUbiquitousItemKey]).isUbiquitousItem) ?? false
+    static func provider(at url: URL) -> CloudProvider? {
+        let resolved = url.resolvingSymlinksInPath().standardizedFileURL
+        let ubiquitous = (try? resolved.resourceValues(forKeys: [.isUbiquitousItemKey]).isUbiquitousItem) == true
+        return CloudProvider.identify(resolved, home: realHome, isUbiquitous: ubiquitous)
     }
 
     static func displayName(for url: URL) -> String {
@@ -45,14 +94,14 @@ enum CloudFiles {
 
     /// Visible subfolders, sorted the way Finder sorts them. Packages (apps, libraries) count as files.
     static func subfolders(of url: URL) -> [URL] {
-        let keys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey]
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey, .isSymbolicLinkKey]
         let contents = (try? FileManager.default.contentsOfDirectory(
             at: url, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]
         )) ?? []
         return contents
             .filter { item in
                 let values = try? item.resourceValues(forKeys: Set(keys))
-                return values?.isDirectory == true && values?.isPackage != true
+                return values?.isDirectory == true && values?.isPackage != true && values?.isSymbolicLink != true
             }
             .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
     }

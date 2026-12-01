@@ -136,13 +136,18 @@ final class AppModel: ObservableObject {
                 broken.append(location)
                 continue
             }
+            guard let provider = CloudFiles.provider(at: url) else {
+                if CloudFiles.isSandboxed { url.stopAccessingSecurityScopedResource() }
+                broken.append(location)
+                continue
+            }
             if stale, let fresh = try? url.bookmarkData(options: bookmarkCreation, includingResourceValuesForKeys: nil, relativeTo: nil) {
                 location.bookmark = fresh
             }
             location.path = url.path
             accessed[location.id] = url
             working.append(location)
-            roots.append(makeRoot(url, id: location.id))
+            roots.append(makeRoot(url, id: location.id, provider: provider))
         }
         locations = working
         brokenLocations = broken
@@ -167,9 +172,9 @@ final class AppModel: ObservableObject {
         panel.prompt = "Grant Access"
         if roots.isEmpty {
             panel.directoryURL = CloudFiles.iCloudDrive
-            panel.message = "Select iCloud Drive, then click Grant Access. Cloudy only changes which files are downloaded. It never deletes anything."
+            panel.message = "Choose a folder in iCloud Drive or another cloud location in Finder."
         } else {
-            panel.message = "Choose another folder stored in iCloud, such as Desktop or Documents."
+            panel.message = "Choose a folder in a cloud drive."
         }
         folderPanel = panel
         // Shown as an ordinary window once the click that asked for it has finished. Run as a modal
@@ -197,8 +202,8 @@ final class AppModel: ObservableObject {
             alertMessage = "Choose “\(name)” with Add Folder instead, so Cloudy is given the real folder."
             return
         }
-        guard CloudFiles.isInICloud(url) else {
-            alertMessage = "“\(name)” isn’t stored in iCloud, so there is nothing for Cloudy to manage there."
+        guard let provider = CloudFiles.provider(at: url) else {
+            alertMessage = "“\(name)” isn’t a cloud folder. Choose a folder inside a cloud drive in Finder."
             return
         }
         if let existing = roots.first(where: { CloudFiles.path(url.path, isWithin: $0.path) }) {
@@ -219,7 +224,7 @@ final class AppModel: ObservableObject {
         brokenLocations.removeAll { $0.path == url.path }
         locations.append(location)
         accessed[location.id] = url
-        roots.append(makeRoot(url, id: location.id))
+        roots.append(makeRoot(url, id: location.id, provider: provider))
         log.notice("added a folder; \(self.roots.count) managed")
         saveLocations()
         restartWatcher()
@@ -281,8 +286,8 @@ final class AppModel: ObservableObject {
 
     // MARK: Folder tree
 
-    private func makeRoot(_ url: URL, id: UUID) -> FolderNode {
-        let node = FolderNode(url: url, name: CloudFiles.displayName(for: url), depth: 0, locationID: id)
+    private func makeRoot(_ url: URL, id: UUID, provider: CloudProvider) -> FolderNode {
+        let node = FolderNode(url: url, name: CloudFiles.displayName(for: url), provider: provider, depth: 0, locationID: id)
         node.isExpanded = true
         loadChildren(of: node, lookAhead: true)
         return node
@@ -303,7 +308,7 @@ final class AppModel: ObservableObject {
             let urls = await lister.subfolders(of: node.url)
             let known = Dictionary(uniqueKeysWithValues: (node.children ?? []).map { ($0.id, $0) })
             let children = urls.map { url in
-                known[url.path] ?? FolderNode(url: url, name: CloudFiles.displayName(for: url), depth: node.depth + 1)
+                known[url.path] ?? FolderNode(url: url, name: CloudFiles.displayName(for: url), provider: node.provider, depth: node.depth + 1)
             }
             if children.map(\.id) != node.children?.map(\.id) {
                 node.children = children
@@ -422,11 +427,23 @@ final class AppModel: ObservableObject {
         return .automatic
     }
 
-    func effectiveMode(for url: URL) -> SyncMode { rules[url.path] ?? inheritedMode(for: url) }
+    func provider(for path: String) -> CloudProvider? {
+        roots.first { CloudFiles.path(path, isWithin: $0.path) }?.provider
+    }
+
+    func effectiveMode(for url: URL) -> SyncMode {
+        let mode = rules[url.path] ?? inheritedMode(for: url)
+        return provider(for: url.path)?.supports(mode) == true ? mode : .automatic
+    }
 
     func setMode(_ mode: SyncMode, for url: URL) {
         let path = url.path
-        guard mode != effectiveMode(for: url) else { return }
+        guard let provider = provider(for: path) else { return }
+        guard provider.supports(mode) else {
+            alertMessage = "Use Finder to change this folder’s availability in \(provider.name)."
+            return
+        }
+        guard mode != (rules[path] ?? inheritedMode(for: url)) else { return }
         rules[path] = mode
         pruneRules()
         saveRules()
@@ -463,13 +480,17 @@ final class AppModel: ObservableObject {
         return CloudFiles.tildePath(path)
     }
 
-    var activeRuleCount: Int { rules.values.filter { $0 != .automatic }.count }
+    private var activeRules: [String: SyncMode] {
+        rules.filter { path, mode in mode != .automatic && provider(for: path)?.supports(mode) == true }
+    }
+
+    var activeRuleCount: Int { activeRules.count }
 
     // MARK: Enforcing
 
     /// Runs a pass now, removing downloads even if their delay hasn't run out.
     func applyNow() {
-        scheduleEnforce(after: 0, immediate: Set(rules.filter { $0.value == .cloudOnly }.keys))
+        scheduleEnforce(after: 0, immediate: Set(activeRules.filter { $0.value == .cloudOnly }.keys))
     }
 
     /// Asks for a pass `delay` seconds from now. An earlier pass already on the way is kept.
@@ -541,7 +562,7 @@ final class AppModel: ObservableObject {
     }
 
     private func filesChanged(_ paths: [String]) {
-        let ruleFolders = rules.filter { $0.value != .automatic }.map(\.key)
+        let ruleFolders = activeRules.keys
         var touchesRule = false
         for path in paths {
             markStale(path, includingInside: false)
@@ -639,7 +660,7 @@ final class AppModel: ObservableObject {
             return FolderStats(localBytes: localBytes, totalBytes: totalBytes, fileCount: files, localCount: local == total ? files : localCount)
         }
         func folder(_ parent: FolderNode, _ name: String, _ folderStats: FolderStats, mode: SyncMode? = nil) -> FolderNode {
-            let node = FolderNode(url: parent.url.appendingPathComponent(name, isDirectory: true), name: name, depth: parent.depth + 1)
+            let node = FolderNode(url: parent.url.appendingPathComponent(name, isDirectory: true), name: name, provider: parent.provider, depth: parent.depth + 1)
             node.stats = folderStats
             node.children = []
             node.needsMeasure = false
@@ -653,7 +674,7 @@ final class AppModel: ObservableObject {
         desktop.isHidden = true
         rules[desktop.path] = .keep
 
-        let root = FolderNode(url: CloudFiles.iCloudDrive, name: "iCloud Drive", depth: 0, locationID: drive.id)
+        let root = FolderNode(url: CloudFiles.iCloudDrive, name: "iCloud Drive", provider: .iCloud, depth: 0, locationID: drive.id)
         root.isExpanded = true
         root.needsMeasure = false
         let projects = folder(root, "Projects", stats(local: 12.1, total: 31.8, files: 4210))
@@ -671,7 +692,7 @@ final class AppModel: ObservableObject {
             folder(root, "Screenshots", stats(local: 1.1, total: 2.4, files: 3050)),
         ]
         root.stats = (root.children ?? []).reduce(FolderStats()) { $0 + ($1.stats ?? FolderStats()) }
-        let hiddenRoot = FolderNode(url: URL(fileURLWithPath: desktop.path, isDirectory: true), name: "Desktop", depth: 0, locationID: desktop.id)
+        let hiddenRoot = FolderNode(url: URL(fileURLWithPath: desktop.path, isDirectory: true), name: "Desktop", provider: .iCloud, depth: 0, locationID: desktop.id)
         hiddenRoot.children = []
         hiddenRoot.needsMeasure = false
 
@@ -711,7 +732,10 @@ final class AppModel: ObservableObject {
         if needsSetup { return "Grant access to get started" }
         if isPaused { return "Paused" }
         if isWorking { return "Checking folders…" }
-        if activeRuleCount == 0 { return "Pick Keep Downloaded or Cloud Only on any folder" }
+        if rules.contains(where: { path, mode in provider(for: path)?.supports(mode) == false }) {
+            return "A saved choice is inactive. See Folders in Settings."
+        }
+        if activeRuleCount == 0 { return "Choose a folder’s availability in its menu" }
         guard let report = lastReport else { return "Waiting to check" }
         var parts: [String] = []
         if report.waitingForDelay > 0 {

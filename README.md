@@ -1,13 +1,17 @@
 # Cloudy
 
-A menu bar utility for macOS that lets you choose, folder by folder, what in iCloud Drive stays on this Mac.
+Cloudy is a macOS menu bar utility for managing which cloud files stay on this Mac. Grant access to a folder from a cloud drive in Finder.
 
-Every folder is in one of three modes:
+iCloud Drive folders support three modes:
 
 - **Keep Downloaded**: every file is kept on this Mac. If macOS removes one to save space, Cloudy downloads it again.
 - **Cloud Only**: files live in iCloud. Any local copy is removed once it is safely uploaded. The file still shows in
   Finder and downloads when you open it; Cloudy removes it again after a delay you choose.
 - **Automatic**: macOS decides, as it does without Cloudy.
+
+Synology Drive on-demand folders in the standard macOS CloudStorage location support **Keep Downloaded** and **Automatic**. Cloudy requests missing downloads through macOS. The Synology client handles the transfer. To release local space or change Synology’s permanent pin, choose **Manage in Finder…** and use Synology’s context menu. For OneDrive, Google Drive, Dropbox, and other recognized File Provider folders, Cloudy shows folder sizes and offers **Manage in Finder…**. No account setup is needed in Cloudy.
+
+Existing rules that a provider cannot apply appear as inactive in Settings. You can clear them there. Automation links use the same provider limits as the menu.
 
 A folder without its own setting follows the folder above it, so a Cloud Only folder can hold a Keep Downloaded
 subfolder and the other way round. Cloudy never deletes or moves files. It only changes which ones are downloaded.
@@ -64,6 +68,12 @@ So Cloudy asks for downloads file by file.
 - `Tools/make-screenshots.swift`: composes the App Store screenshots from captures of the app.
 - `Tools/make-icon.swift`: renders the app icon PNGs into the asset catalog. It holds several designs; the app uses
   `split-a` (`swift Tools/make-icon.swift Cloudy/Assets.xcassets/AppIcon.appiconset split-a`).
+
+The provider policy check runs locally with synthetic paths:
+
+```sh
+swiftc -parse-as-library Cloudy/Model/SyncMode.swift Cloudy/Services/CloudFiles.swift Prototype/provider-policy-check.swift -o /tmp/cloudy-provider-check && /tmp/cloudy-provider-check
+```
 
 ## Building
 

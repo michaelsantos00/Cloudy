@@ -137,7 +137,7 @@ private struct WelcomeSheet: View {
                     .foregroundStyle(.green)
                 Text("You’re set")
                     .font(.title2.weight(.semibold))
-                Text("Click the cloud in the menu bar and pick Keep Downloaded or Cloud Only on any folder.")
+                Text("Click the cloud in the menu bar to see the availability options for your folders.")
                     .multilineTextAlignment(.center)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
