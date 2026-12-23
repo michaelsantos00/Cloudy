@@ -58,9 +58,19 @@ struct KeepDownloadedTests {
         precondition(Set(queue.due(at: now.addingTimeInterval(301), limit: 9)) == ["a", "c"])
         // Adding something again must not reset how long it has been waiting.
         queue.add(.init(path: "a", size: 10, isFolder: false, isCloudOnly: true), folder: "/f")
-        precondition(queue.items["a"]?.attempts == 1 && queue.failures.isEmpty)
+        precondition(queue.items["a"]?.attempts == 1 && queue.failures(at: now).isEmpty)
         for _ in 1..<DownloadQueue.stuckAfter { queue.markAsked("a", at: now, error: nil) }
-        precondition(queue.failures.map(\.path) == ["a"])
+        precondition(queue.failures(at: now).map(\.path) == ["a"])
+        // A long line isn't a problem while files in the folder keep arriving, but an error always is.
+        queue.add(.init(path: "d", size: 10, isFolder: false, isCloudOnly: true), folder: "/f")
+        queue.add(.init(path: "other", size: 10, isFolder: false, isCloudOnly: true), folder: "/g")
+        for _ in 0..<DownloadQueue.stuckAfter { queue.markAsked("other", at: now, error: nil) }
+        precondition(queue.arrived("d", at: now) != nil && queue.arrived("d", at: now) == nil)
+        precondition(queue.failures(at: now.addingTimeInterval(3500)).map(\.path) == ["other"])
+        precondition(Set(queue.failures(at: now.addingTimeInterval(3700)).map(\.path)) == ["a", "other"])
+        queue.markAsked("a", at: now, error: "Refused")
+        precondition(Set(queue.failures(at: now).map(\.reason)).contains("Refused"))
+        queue.remove("other")
         queue.retryNow()
         precondition(queue.due(at: now, limit: 9).count == 3)
     }

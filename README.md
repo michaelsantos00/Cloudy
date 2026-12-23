@@ -34,7 +34,8 @@ icon turns it off, after a quit and reopen that the app offers to do itself.
   files. Whole folders are only walked at launch, when their setting changes, on Apply Now and once a day. Only folders
   with a Keep Downloaded or Cloud Only setting are looked at.
 - Files that are still missing are remembered and asked for again after 5 minutes, then at growing intervals up to an
-  hour. Ones that don't arrive are listed in Settings ▸ Activity.
+  hour. Ones the cloud service refuses are listed in Settings ▸ Activity. So are ones that still haven't arrived after
+  four tries, unless other files in the folder arrived in the last hour.
 - Keep Downloaded in iCloud Drive also sets Finder's own Keep Downloaded, so macOS leaves the files alone to begin
   with. Finder stores that as an attribute on the folder (`com.apple.fileprovider.pinned#PX`). Apple doesn't document
   it, so Cloudy doesn't rely on it. Pins set in Finder are never removed.
