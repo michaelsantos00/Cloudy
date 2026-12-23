@@ -37,6 +37,9 @@ struct SettingsView: View {
 struct GeneralSettings: View {
     @EnvironmentObject private var model: AppModel
     @AppStorage(DockIcon.hiddenKey) private var dockIconHidden = false
+    #if !APPSTORE
+    @AppStorage(RemovalRecovery.preferenceKey) private var retryBlockedRemovals = false
+    #endif
     @State private var showRelaunchAlert = false
     @Bindable private var updater = AppUpdater.shared
 
@@ -85,6 +88,12 @@ struct GeneralSettings: View {
                         Text(choice.title).tag(choice.minutes)
                     }
                 }
+                #if !APPSTORE
+                if !CloudFiles.isSandboxed {
+                    Toggle("Retry blocked removals with Apple’s iCloud tool", isOn: $retryBlockedRemovals)
+                        .help("When iCloud returns error −2008, try brctl evict on uploaded files with Keep Downloaded off. Applies on the next check.")
+                }
+                #endif
             } header: {
                 Text("Cloud Only folders")
             } footer: {

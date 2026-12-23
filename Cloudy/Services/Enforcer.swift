@@ -51,6 +51,9 @@ actor Enforcer {
         immediate: Set<String>
     ) -> EnforceReport {
         var report = EnforceReport()
+        #if !APPSTORE
+        var recovery = RemovalRecovery(enabled: UserDefaults.standard.bool(forKey: RemovalRecovery.preferenceKey))
+        #endif
         let now = Date()
         var stillLocal = Set<String>()
         var spaceLeft: Int64?
@@ -114,11 +117,25 @@ actor Enforcer {
                     let itemBytes = isPackage ? CloudFiles.measure(item).localBytes : size
                     do {
                         try FileManager.default.evictUbiquitousItem(at: item)
-                        count += 1
-                        bytes += itemBytes
                     } catch {
-                        note(error, at: item, in: &report)
+                        let failure = RemovalFailure(error)
+                        if failure == .unsynced {
+                            report.waitingForUpload += 1
+                            continue
+                        }
+                        #if !APPSTORE
+                        let recovered = recovery.retry(item, failure: failure, isPackage: isPackage)
+                        #else
+                        let recovered = false
+                        #endif
+                        if !recovered {
+                            note(error, at: item, in: &report, reason: failure.reason)
+                            continue
+                        }
                     }
+                    count += 1
+                    bytes += itemBytes
+                    stillLocal.remove(item.path)
 
                 case .keep:
                     guard isPackage || (!hasBlocks && size > 0) else { continue }
@@ -168,10 +185,10 @@ actor Enforcer {
         try? URL(fileURLWithPath: url.path).resourceValues(forKeys: Self.cloudKeys)
     }
 
-    private func note(_ error: Error, at url: URL, in report: inout EnforceReport) {
+    private func note(_ error: Error, at url: URL, in report: inout EnforceReport, reason: String? = nil) {
         report.failureCount += 1
         if report.failures.count < 50 {
-            report.failures.append(Failure(path: url.path, reason: error.localizedDescription))
+            report.failures.append(Failure(path: url.path, reason: reason ?? error.localizedDescription))
         }
     }
 }

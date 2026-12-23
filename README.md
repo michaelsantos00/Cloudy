@@ -47,6 +47,28 @@ and both run the same create → upload → remove download → download again t
 
 So Cloudy asks for downloads file by file.
 
+### Blocked download removals
+
+On the direct download build, Settings ▸ General ▸ **Retry blocked removals with Apple’s iCloud tool**
+enables an optional workaround for File Provider error −2008. The default is off. If the normal call fails with
+that error, Cloudy checks the file’s current iCloud status with `fileproviderctl evaluate`. It tries `brctl evict`
+only for fully uploaded, unpinned regular files in iCloud Drive. Cloudy skips the retry if any required flag
+is missing, repeated or unreadable. After two consecutive failures to read the status or verify a removal,
+Cloudy stops using the tools for the rest of that pass. These macOS commands and their output may change
+between releases. The App Store build excludes them.
+
+To run the offline checks from the project root on a Mac with the Command Line Tools installed, use
+
+```sh
+mkdir -p build
+swiftc -parse-as-library Cloudy/Model/SyncMode.swift Cloudy/Services/{CloudFiles,RemovalRecovery}.swift \
+    Tests/RemovalRecoveryTests.swift -o build/RemovalRecoveryTests
+build/RemovalRecoveryTests
+```
+
+To check the App Store variant, add `-D APPSTORE` after `swiftc` and run the resulting executable again.
+Both variants use simulated errors and leave iCloud Drive files alone.
+
 ## Project layout
 
 - `Cloudy/CloudyApp.swift`: app entry (a `MenuBarExtra` window), app delegate, settings and welcome windows.
