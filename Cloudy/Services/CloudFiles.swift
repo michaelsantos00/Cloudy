@@ -108,6 +108,10 @@ enum CloudFiles {
 
     /// Adds up the files under `url`. With `recursive` off, only the files directly inside it.
     static func measure(_ url: URL, recursive: Bool = true, isCancelled: () -> Bool = { false }) -> FolderStats {
+        FileScan.withoutFetching { measureListed(url, recursive: recursive, isCancelled: isCancelled) }
+    }
+
+    private static func measureListed(_ url: URL, recursive: Bool, isCancelled: () -> Bool) -> FolderStats {
         let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .totalFileAllocatedSizeKey]
         var options: FileManager.DirectoryEnumerationOptions = [.skipsHiddenFiles]
         if !recursive { options.insert(.skipsSubdirectoryDescendants) }
@@ -133,9 +137,11 @@ enum CloudFiles {
         return stats
     }
 
+    /// Space that is free right now. The "important usage" figure also counts what macOS could clear,
+    /// which includes the very downloads Cloudy is keeping.
     static func freeSpace(at url: URL) -> Int64? {
-        let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
-        return values?.volumeAvailableCapacityForImportantUsage
+        let values = try? URL(fileURLWithPath: url.path).resourceValues(forKeys: [.volumeAvailableCapacityKey])
+        return values?.volumeAvailableCapacity.map(Int64.init)
     }
 }
 

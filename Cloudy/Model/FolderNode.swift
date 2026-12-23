@@ -20,6 +20,7 @@ final class FolderNode: ObservableObject, Identifiable {
     /// For a granted folder: the files directly inside it. Its `stats` add the subfolders on top.
     var looseStats: FolderStats?
     var needsMeasure = true
+    var measureAgainAfter = Date.distantPast
 
     nonisolated var id: String { url.path }
     var isRoot: Bool { locationID != nil }

@@ -31,7 +31,8 @@ final class AppModel: ObservableObject {
     @Published var isPaused: Bool {
         didSet {
             defaults.set(isPaused, forKey: Keys.paused)
-            if !isPaused { scheduleEnforce(after: 0.5) }
+            // Changes weren't followed while paused.
+            if !isPaused { scheduleEnforce(after: 0.5, scope: .everything, reason: "resumed") }
         }
     }
 
@@ -39,7 +40,7 @@ final class AppModel: ObservableObject {
     @Published var delayMinutes: Int {
         didSet {
             defaults.set(delayMinutes, forKey: Keys.delay)
-            scheduleEnforce(after: 0.5)
+            scheduleEnforce(after: 0.5, reason: "delay changed")
         }
     }
 
@@ -66,6 +67,7 @@ final class AppModel: ObservableObject {
         static let activity = "activity"
         static let welcomed = "welcomed"
         static let hidesSingleRoot = "hideSingleFolderRow"
+        static let pinned = "pinnedFolders"
     }
 
     private let defaults = UserDefaults.standard
@@ -82,8 +84,12 @@ final class AppModel: ObservableObject {
     /// Folders being cleared on request, and until when. Kept for a while so files that were still
     /// uploading when the person chose Cloud Only go as soon as they finish, not after the usual delay.
     private var immediateUntil: [String: Date] = [:]
-    private var needsAnotherPass = false
+    /// What the next pass will look at, and why.
+    private var pendingScope = PassScope()
+    private var pendingReasons: Set<String> = []
+    private var isEnforcing = false
     private var lastEnforceFinished = Date.distantPast
+    private var lastFullCheck = Date.distantPast
 
     private var statsTimer: Task<Void, Never>?
     private var measureTasks: [String: Task<Void, Never>] = [:]
@@ -113,10 +119,14 @@ final class AppModel: ObservableObject {
         }
         restoreLocations()
 
-        safetyTimer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { _ in
-            Task { @MainActor in AppModel.shared.scheduleEnforce(after: 0) }
+        // Changes are followed as they happen. Once a day everything is checked, in case one was missed.
+        let timer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { _ in
+            Task { @MainActor in AppModel.shared.checkEverythingIfDue() }
         }
-        scheduleEnforce(after: 2)
+        timer.tolerance = 300
+        safetyTimer = timer
+        syncPins()
+        scheduleEnforce(after: 2, scope: .everything, reason: "launch")
     }
 
     var needsSetup: Bool { roots.isEmpty }
@@ -239,13 +249,15 @@ final class AppModel: ObservableObject {
         saveLocations()
         restartWatcher()
         alertMessage = nil
-        scheduleEnforce(after: 1)
+        syncPins()
+        scheduleEnforce(after: 1, scope: PassScope(folders: [url.path]), reason: "folder added")
     }
 
     /// Stops managing a granted folder and forgets the rules inside it.
     func removeLocation(_ id: UUID) {
         guard let location = (locations + brokenLocations).first(where: { $0.id == id }) else { return }
         rules = rules.filter { !CloudFiles.path($0.key, isWithin: location.path) }
+        // Saving also takes Cloudy's pins off, which needs the access that is dropped next.
         saveRules()
         dropLocation(id)
         saveLocations()
@@ -289,8 +301,8 @@ final class AppModel: ObservableObject {
 
     private func restartWatcher() {
         watcher?.stop()
-        watcher = FolderWatcher(paths: roots.map(\.path)) { [weak self] paths in
-            MainActor.assumeIsolated { self?.filesChanged(paths) }
+        watcher = FolderWatcher(paths: roots.map(\.path)) { [weak self] changes in
+            MainActor.assumeIsolated { self?.filesChanged(changes) }
         }
     }
 
@@ -377,7 +389,8 @@ final class AppModel: ObservableObject {
     // MARK: Sizes
 
     func refreshStats() {
-        for node in visibleNodes() where node.needsMeasure { measure(node) }
+        let now = Date()
+        for node in visibleNodes() where node.needsMeasure && node.measureAgainAfter <= now { measure(node) }
     }
 
     private func measure(_ node: FolderNode) {
@@ -386,15 +399,18 @@ final class AppModel: ObservableObject {
         node.needsMeasure = false
         node.isMeasuring = true
         let id = node.id
-        measureTasks[id] = Task { [weak self] in
+        let started = Date()
+        measureTasks[id] = Task(priority: .utility) { [weak self] in
             // A granted folder only counts its own files here; its subfolders are added from their rows.
             let stats = await self?.measurer.measure(node.url, recursive: !node.isRoot) ?? FolderStats()
             guard let self else { return }
             measureTasks[id] = nil
             node.isMeasuring = false
+            // A folder that takes a while to add up isn't added up again for every file that changes in it.
+            node.measureAgainAfter = Date().addingTimeInterval(Date().timeIntervalSince(started) * 20)
             if node.isRoot { node.looseStats = stats } else { node.stats = stats }
             updateRootTotals()
-            if node.needsMeasure, panelVisible { measure(node) }
+            if node.needsMeasure, panelVisible { scheduleStatsRefresh(after: 4) }
         }
     }
 
@@ -475,8 +491,8 @@ final class AppModel: ObservableObject {
         pruneRules()
         saveRules()
         switch mode {
-        case .cloudOnly: scheduleEnforce(after: 0.3, immediate: [path])
-        case .keep: scheduleEnforce(after: 0.3)
+        case .cloudOnly: scheduleEnforce(after: 0.3, scope: PassScope(folders: [path]), reason: "setting changed", immediate: [path])
+        case .keep: scheduleEnforce(after: 0.3, scope: PassScope(folders: [path]), reason: "setting changed")
         case .automatic: break
         }
     }
@@ -485,7 +501,7 @@ final class AppModel: ObservableObject {
         rules[path] = nil
         pruneRules()
         saveRules()
-        scheduleEnforce(after: 0.5)
+        scheduleEnforce(after: 0.5, scope: PassScope(folders: [path]), reason: "setting changed")
     }
 
     /// Drops rules that say the same as the folder above them.
@@ -497,6 +513,29 @@ final class AppModel: ObservableObject {
 
     private func saveRules() {
         defaults.set(rules.mapValues(\.rawValue), forKey: Keys.rules)
+        syncPins()
+    }
+
+    /// Sets Finder's Keep Downloaded on iCloud folders that should stay, so macOS doesn't remove their
+    /// files to begin with, and takes it off again when the setting changes. A pin the person set in
+    /// Finder is never removed.
+    private func syncPins() {
+        guard !isDemo else { return }
+        let keep = activeRules.filter { $0.value == .keep && provider(for: $0.key) == .iCloud }.map(\.key)
+        let wanted = FolderPin.targets(keep: keep, rules: rules, drive: CloudFiles.iCloudDrive.path) {
+            (try? FileManager.default.contentsOfDirectory(atPath: $0)) ?? []
+        }
+        let before = Set(defaults.stringArray(forKey: Keys.pinned) ?? [])
+        var ours = before
+        // A folder that can't be reached now keeps its entry, to be tidied up when it can.
+        for path in before.subtracting(wanted) where provider(for: path) != nil {
+            FolderPin.clear(path)
+            ours.remove(path)
+        }
+        for path in wanted where !FolderPin.isSet(path) && FolderPin.set(path) { ours.insert(path) }
+        guard ours != before else { return }
+        defaults.set(ours.sorted(), forKey: Keys.pinned)
+        log.notice("pinned \(ours.count) iCloud items")
     }
 
     /// "iCloud Drive/Photos/2021" for a path inside a granted folder.
@@ -515,13 +554,26 @@ final class AppModel: ObservableObject {
 
     // MARK: Enforcing
 
-    /// Runs a pass now, removing downloads even if their delay hasn't run out.
+    /// Checks everything now, trying again what failed and removing downloads even if their delay hasn't run out.
     func applyNow() {
-        scheduleEnforce(after: 0, immediate: Set(activeRules.filter { $0.value == .cloudOnly }.keys))
+        scheduleEnforce(
+            after: 0, scope: PassScope(isEverything: true, retries: true), reason: "apply now",
+            immediate: Set(activeRules.filter { $0.value == .cloudOnly }.keys)
+        )
     }
 
-    /// Asks for a pass `delay` seconds from now. An earlier pass already on the way is kept.
-    func scheduleEnforce(after delay: TimeInterval, immediate: Set<String> = []) {
+    private func checkEverythingIfDue() {
+        guard Date().timeIntervalSince(lastFullCheck) > 86_400 else { return }
+        scheduleEnforce(after: 0, scope: .everything, reason: "daily")
+    }
+
+    /// Asks for a pass over `scope` `delay` seconds from now. What is outstanding from earlier passes is
+    /// always looked at too. An earlier pass already on the way is kept, and takes this scope along.
+    private func scheduleEnforce(
+        after delay: TimeInterval, scope: PassScope = PassScope(), reason: String, immediate: Set<String> = []
+    ) {
+        pendingScope.formUnion(scope)
+        pendingReasons.insert(reason)
         for path in immediate { immediateUntil[path] = Date().addingTimeInterval(600) }
         let fireDate = Date().addingTimeInterval(delay)
         if enforceTimer != nil, let scheduled = enforceFireDate, scheduled <= fireDate { return }
@@ -533,37 +585,49 @@ final class AppModel: ObservableObject {
             enforceTimer = nil
             enforceFireDate = nil
             // Its own task, so scheduling the next pass can't cancel this one half way.
-            Task { await self.runEnforce() }
+            Task(priority: .utility) { await self.runEnforce() }
         }
     }
 
     private func runEnforce() async {
+        // A pass that is running schedules the next one when it ends.
+        guard !isEnforcing else { return }
+        let scope = pendingScope
+        let reason = pendingReasons.sorted().joined(separator: ", ")
+        pendingScope = PassScope()
+        pendingReasons = []
         guard !isPaused, !roots.isEmpty, !isDemo else { return }
-        guard !isWorking else {
-            needsAnotherPass = true
-            return
-        }
         guard activeRuleCount > 0 else {
             lastChecked = Date()
             lastReport = EnforceReport()
             return
         }
-        isWorking = true
+        let started = Date()
+        isEnforcing = true
+        // Looking at a few files takes no time; only show it when whole folders are gone through.
+        isWorking = scope.isEverything || scope.folders.contains { rules[$0] != nil }
         immediateUntil = immediateUntil.filter { $0.value > Date() }
         let immediate = Set(immediateUntil.keys)
         let report = await enforcer.enforce(
             rules: rules, accessible: roots.map(\.path),
-            delay: TimeInterval(delayMinutes * 60), immediate: immediate
+            delay: TimeInterval(delayMinutes * 60), immediate: immediate, scope: scope
         )
+        isEnforcing = false
         isWorking = false
         lastChecked = Date()
         lastEnforceFinished = Date()
+        if scope.isEverything { lastFullCheck = Date() }
         lastReport = report
         let removed = report.entries.filter { $0.kind == .removed }.reduce(0) { $0 + $1.count }
         let fetched = report.entries.filter { $0.kind == .downloading }.reduce(0) { $0 + $1.count }
-        log.notice("pass: \(report.scannedFiles) files checked, \(removed) downloads removed (\(report.freedBytes) bytes), \(fetched) downloads requested, \(report.waitingForUpload) uploading, \(report.waitingForDelay) waiting, \(report.skippedForSpace) skipped for space, \(report.failureCount) failed")
-        for failure in report.failures.prefix(5) {
-            log.notice("failed: \(failure.path, privacy: .private) \(failure.reason, privacy: .public)")
+        let seconds = Date().timeIntervalSince(started).formatted(.number.precision(.fractionLength(1)))
+        let summary = "\(scope.isEverything ? "full check" : "check") (\(reason)): \(report.scannedFiles) files in \(seconds)s, \(removed) downloads removed (\(report.freedBytes) bytes), \(fetched) downloads requested, \(report.downloading) on their way, \(report.waitingForUpload) uploading, \(report.waitingForDelay) waiting, \(report.skippedForSpace) held for space, \(report.failureCount) failed"
+        // Checks that did nothing are only kept in the log for a short while.
+        log.log(level: scope.isEverything || removed + fetched > 0 ? .default : .info, "\(summary, privacy: .public)")
+        if scope.isEverything {
+            for failure in report.failures.prefix(5) {
+                log.notice("failed: \(failure.path, privacy: .private) \(failure.reason, privacy: .public)")
+            }
         }
 
         if !report.entries.isEmpty {
@@ -578,29 +642,33 @@ final class AppModel: ObservableObject {
         if !report.changedFolders.isEmpty { scheduleStatsRefresh(after: 3) }
 
         if report.waitingForUpload == 0 { immediateUntil = [:] }
-        if needsAnotherPass {
-            needsAnotherPass = false
-            scheduleEnforce(after: 5)
-        } else if report.waitingForUpload > 0, !immediate.isEmpty {
-            scheduleEnforce(after: 20)
-        } else if let due = report.nextDue {
-            scheduleEnforce(after: max(10, due.timeIntervalSinceNow + 2))
-        }
+        // Asked for while this pass was running.
+        if enforceTimer == nil, let reason = pendingReasons.first { scheduleEnforce(after: 5, reason: reason) }
+        if let next = report.nextCheck { scheduleEnforce(after: max(10, next.timeIntervalSinceNow + 2), reason: "follow-up") }
     }
 
-    private func filesChanged(_ paths: [String]) {
-        let ruleFolders = activeRules.keys
-        var touchesRule = false
-        for path in paths {
-            markStale(path, includingInside: false)
-            if !touchesRule, ruleFolders.contains(where: { CloudFiles.path(path, isWithin: $0) }) {
-                touchesRule = true
+    private func filesChanged(_ changes: [FileChange]) {
+        let ruleFolders = Array(activeRules.keys)
+        let upToDate = visibleNodes().filter { !$0.needsMeasure }
+        var scope = PassScope()
+        var driveChanged = false
+        for change in changes {
+            // Hidden files aren't part of the sizes shown.
+            if change.includesContents || !change.path.contains("/.") {
+                for node in upToDate where CloudFiles.path(change.path, isWithin: node.path) { node.needsMeasure = true }
             }
+            if ruleFolders.contains(where: { CloudFiles.path(change.path, isWithin: $0) }) {
+                if change.includesContents { scope.folders.insert(change.path) } else { scope.paths.insert(change.path) }
+            } else if change.includesContents, ruleFolders.contains(where: { CloudFiles.path($0, isWithin: change.path) }) {
+                scope.folders.insert(change.path)
+            }
+            if !driveChanged { driveChanged = (change.path as NSString).deletingLastPathComponent == CloudFiles.iCloudDrive.path }
         }
         if panelVisible { scheduleStatsRefresh(after: 4) }
-        // While a big download or cleanup is under way changes arrive constantly: check at most every 20 seconds.
-        if touchesRule {
-            scheduleEnforce(after: max(3, 20 - Date().timeIntervalSince(lastEnforceFinished)))
+        if driveChanged { syncPins() }
+        // Changes can arrive constantly while a lot is being downloaded: look at them at most every 20 seconds.
+        if scope != PassScope() {
+            scheduleEnforce(after: max(3, 20 - Date().timeIntervalSince(lastEnforceFinished)), scope: scope, reason: "changes")
         }
     }
 
@@ -774,6 +842,9 @@ final class AppModel: ObservableObject {
         }
         if report.waitingForUpload > 0 {
             parts.append(Format.count(report.waitingForUpload, "file", "files") + " still uploading")
+        }
+        if report.downloading > 0 {
+            parts.append("Downloading " + Format.count(report.downloading, "item", "items"))
         }
         if report.skippedForSpace > 0 {
             parts.append("Not enough free space for " + Format.count(report.skippedForSpace, "download", "downloads"))
