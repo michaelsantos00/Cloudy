@@ -230,7 +230,7 @@ actor Enforcer {
         }
         if entry.isCloudOnly {
             missing.add(entry, folder: rule)
-        } else if missing.remove(path) != nil, entry.isFolder {
+        } else if missing.arrived(path, at: pass.now) != nil, entry.isFolder {
             // A folder that wasn't listed now is, so its files can be looked at.
             scanKept(path, rule: rule, in: &pass)
         }
@@ -398,7 +398,7 @@ actor Enforcer {
             }
         }
 
-        var failures = missing.failures
+        var failures = missing.failures(at: pass.now)
         report.skippedForSpace = missing.heldCount
         report.downloading = missing.items.count - failures.count - report.skippedForSpace
         for (path, item) in local {

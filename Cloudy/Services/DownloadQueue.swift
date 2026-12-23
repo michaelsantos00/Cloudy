@@ -19,10 +19,14 @@ struct DownloadQueue {
     /// Asked for at most this many at a time, with at most this many on their way.
     static let batch = 1_000
     static let inFlightLimit = 5_000
-    /// After this many tries an item is listed as a problem. Cloudy still keeps trying.
+    /// After this many tries an item can be listed as a problem. Cloudy still keeps trying.
     static let stuckAfter = 4
+    /// While a folder's files keep arriving, the rest are only waiting in line, however often they were asked for.
+    static let quietAfter: TimeInterval = 3600
 
     private(set) var items: [String: Item] = [:]
+    /// When something last arrived, by the folder the setting is on.
+    private var lastArrival: [String: Date] = [:]
 
     /// 5 minutes after the first try, then twice as long each time, up to an hour.
     static func wait(after attempts: Int) -> TimeInterval {
@@ -36,6 +40,14 @@ struct DownloadQueue {
 
     @discardableResult
     mutating func remove(_ path: String) -> Item? { items.removeValue(forKey: path) }
+
+    /// The item is on this Mac now.
+    @discardableResult
+    mutating func arrived(_ path: String, at now: Date) -> Item? {
+        guard let item = remove(path) else { return nil }
+        lastArrival[item.folder] = now
+        return item
+    }
 
     mutating func keepOnly(_ isIncluded: (String, Item) -> Bool) { items = items.filter { isIncluded($0.key, $0.value) } }
 
@@ -75,10 +87,15 @@ struct DownloadQueue {
     var nextCheck: Date? { items.values.lazy.map(\.next).min() }
     var heldCount: Int { items.values.lazy.filter(\.isHeld).count }
 
-    func isStuck(_ item: Item) -> Bool { !item.isHeld && (item.error != nil || item.attempts >= Self.stuckAfter) }
+    func isStuck(_ item: Item, at now: Date) -> Bool {
+        if item.isHeld { return false }
+        if item.error != nil { return true }
+        let isArriving = lastArrival[item.folder].map { now.timeIntervalSince($0) < Self.quietAfter } ?? false
+        return item.attempts >= Self.stuckAfter && !isArriving
+    }
 
-    var failures: [Failure] {
-        items.filter { isStuck($0.value) }.map { path, item in
+    func failures(at now: Date) -> [Failure] {
+        items.filter { isStuck($0.value, at: now) }.map { path, item in
             Failure(path: path, reason: item.error
                 ?? "Asked \(item.attempts) times, but the cloud service hasn’t delivered it. Cloudy will keep trying.")
         }
