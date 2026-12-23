@@ -37,6 +37,9 @@ struct SettingsView: View {
 struct GeneralSettings: View {
     @EnvironmentObject private var model: AppModel
     @AppStorage(DockIcon.hiddenKey) private var dockIconHidden = false
+    #if !APPSTORE
+    @AppStorage(RemovalRecovery.preferenceKey) private var retryBlockedRemovals = false
+    #endif
     @State private var showRelaunchAlert = false
     @Bindable private var updater = AppUpdater.shared
 
@@ -85,6 +88,12 @@ struct GeneralSettings: View {
                         Text(choice.title).tag(choice.minutes)
                     }
                 }
+                #if !APPSTORE
+                if !CloudFiles.isSandboxed {
+                    Toggle("Retry blocked removals with Apple’s iCloud tool", isOn: $retryBlockedRemovals)
+                        .help("When iCloud returns error −2008, try brctl evict on uploaded files with Keep Downloaded off. Applies on the next check.")
+                }
+                #endif
             } header: {
                 Text("Cloud Only folders")
             } footer: {
@@ -162,9 +171,17 @@ struct FolderSettings: View {
                 }
                 Button("Add Folder…") { model.chooseLocation() }
             } header: {
-                Text("Folders Cloudy can manage")
+                Text("Cloud folders")
             } footer: {
-                Text("Add iCloud Drive, plus Desktop or Documents if they are stored in iCloud. A folder that isn’t shown in the menu bar is still managed in the background.")
+                Text("iCloud Drive supports both modes. Synology Drive supports Keep Downloaded. Use Finder for other providers’ availability controls.")
+            }
+
+            Section {
+                Toggle("Hide the top folder when there is only one", isOn: $model.hidesSingleRoot)
+            } header: {
+                Text("Menu bar")
+            } footer: {
+                Text("With a single folder in the menu bar, Cloudy lists what’s inside it and leaves out the folder’s own row. Its setting stays here, in the list above.")
             }
 
             Section("Your choices") {
@@ -182,7 +199,8 @@ struct FolderSettings: View {
                             Text(model.displayPath(path))
                                 .lineLimit(1)
                                 .truncationMode(.middle)
-                            Text(mode.title)
+                            Text(model.provider(for: path).map { $0.supports(mode) } == false
+                                ? "\(mode.title) · Inactive for this provider" : mode.title)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }

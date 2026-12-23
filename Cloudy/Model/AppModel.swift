@@ -16,7 +16,7 @@ final class AppModel: ObservableObject {
     /// Locations whose saved access no longer works (folder moved, permission reset).
     @Published private(set) var brokenLocations: [Location] = []
     @Published private(set) var roots: [FolderNode] = [] {
-        didSet { visibleRowCount = visibleNodes().count }
+        didSet { visibleRowCount = panelRowCount() }
     }
     /// Rows currently shown in the panel, which sizes itself to fit them.
     @Published private(set) var visibleRowCount = 0
@@ -31,7 +31,8 @@ final class AppModel: ObservableObject {
     @Published var isPaused: Bool {
         didSet {
             defaults.set(isPaused, forKey: Keys.paused)
-            if !isPaused { scheduleEnforce(after: 0.5) }
+            // Changes weren't followed while paused.
+            if !isPaused { scheduleEnforce(after: 0.5, scope: .everything, reason: "resumed") }
         }
     }
 
@@ -39,7 +40,15 @@ final class AppModel: ObservableObject {
     @Published var delayMinutes: Int {
         didSet {
             defaults.set(delayMinutes, forKey: Keys.delay)
-            scheduleEnforce(after: 0.5)
+            scheduleEnforce(after: 0.5, reason: "delay changed")
+        }
+    }
+
+    /// With one folder in the menu bar, list what is inside it and leave out the folder's own row.
+    @Published var hidesSingleRoot: Bool {
+        didSet {
+            defaults.set(hidesSingleRoot, forKey: Keys.hidesSingleRoot)
+            visibleRowCount = panelRowCount()
         }
     }
 
@@ -57,6 +66,8 @@ final class AppModel: ObservableObject {
         static let freed = "totalFreed"
         static let activity = "activity"
         static let welcomed = "welcomed"
+        static let hidesSingleRoot = "hideSingleFolderRow"
+        static let pinned = "pinnedFolders"
     }
 
     private let defaults = UserDefaults.standard
@@ -73,8 +84,12 @@ final class AppModel: ObservableObject {
     /// Folders being cleared on request, and until when. Kept for a while so files that were still
     /// uploading when the person chose Cloud Only go as soon as they finish, not after the usual delay.
     private var immediateUntil: [String: Date] = [:]
-    private var needsAnotherPass = false
+    /// What the next pass will look at, and why.
+    private var pendingScope = PassScope()
+    private var pendingReasons: Set<String> = []
+    private var isEnforcing = false
     private var lastEnforceFinished = Date.distantPast
+    private var lastFullCheck = Date.distantPast
 
     private var statsTimer: Task<Void, Never>?
     private var measureTasks: [String: Task<Void, Never>] = [:]
@@ -89,6 +104,7 @@ final class AppModel: ObservableObject {
     private init() {
         isPaused = defaults.bool(forKey: Keys.paused)
         delayMinutes = defaults.object(forKey: Keys.delay) as? Int ?? 60
+        hidesSingleRoot = defaults.bool(forKey: Keys.hidesSingleRoot)
         totalFreed = (defaults.object(forKey: Keys.freed) as? NSNumber)?.int64Value ?? 0
         if let stored = defaults.dictionary(forKey: Keys.rules) as? [String: String] {
             rules = stored.compactMapValues(SyncMode.init(rawValue:))
@@ -103,10 +119,14 @@ final class AppModel: ObservableObject {
         }
         restoreLocations()
 
-        safetyTimer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { _ in
-            Task { @MainActor in AppModel.shared.scheduleEnforce(after: 0) }
+        // Changes are followed as they happen. Once a day everything is checked, in case one was missed.
+        let timer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { _ in
+            Task { @MainActor in AppModel.shared.checkEverythingIfDue() }
         }
-        scheduleEnforce(after: 2)
+        timer.tolerance = 300
+        safetyTimer = timer
+        syncPins()
+        scheduleEnforce(after: 2, scope: .everything, reason: "launch")
     }
 
     var needsSetup: Bool { roots.isEmpty }
@@ -136,17 +156,22 @@ final class AppModel: ObservableObject {
                 broken.append(location)
                 continue
             }
+            guard let provider = CloudFiles.provider(at: url) else {
+                if CloudFiles.isSandboxed { url.stopAccessingSecurityScopedResource() }
+                broken.append(location)
+                continue
+            }
             if stale, let fresh = try? url.bookmarkData(options: bookmarkCreation, includingResourceValuesForKeys: nil, relativeTo: nil) {
                 location.bookmark = fresh
             }
             location.path = url.path
             accessed[location.id] = url
             working.append(location)
-            roots.append(makeRoot(url, id: location.id))
+            roots.append(makeRoot(url, id: location.id, provider: provider))
         }
         locations = working
         brokenLocations = broken
-        visibleRowCount = visibleNodes().count
+        visibleRowCount = panelRowCount()
         log.notice("restored \(working.count) folders (\(working.filter(\.isHidden).count) hidden), \(broken.count) without access")
         restartWatcher()
     }
@@ -167,9 +192,9 @@ final class AppModel: ObservableObject {
         panel.prompt = "Grant Access"
         if roots.isEmpty {
             panel.directoryURL = CloudFiles.iCloudDrive
-            panel.message = "Select iCloud Drive, then click Grant Access. Cloudy only changes which files are downloaded. It never deletes anything."
+            panel.message = "Choose a folder in iCloud Drive or another cloud location in Finder."
         } else {
-            panel.message = "Choose another folder stored in iCloud, such as Desktop or Documents."
+            panel.message = "Choose a folder in a cloud drive."
         }
         folderPanel = panel
         // Shown as an ordinary window once the click that asked for it has finished. Run as a modal
@@ -197,8 +222,8 @@ final class AppModel: ObservableObject {
             alertMessage = "Choose “\(name)” with Add Folder instead, so Cloudy is given the real folder."
             return
         }
-        guard CloudFiles.isInICloud(url) else {
-            alertMessage = "“\(name)” isn’t stored in iCloud, so there is nothing for Cloudy to manage there."
+        guard let provider = CloudFiles.provider(at: url) else {
+            alertMessage = "“\(name)” isn’t a cloud folder. Choose a folder inside a cloud drive in Finder."
             return
         }
         if let existing = roots.first(where: { CloudFiles.path(url.path, isWithin: $0.path) }) {
@@ -219,18 +244,20 @@ final class AppModel: ObservableObject {
         brokenLocations.removeAll { $0.path == url.path }
         locations.append(location)
         accessed[location.id] = url
-        roots.append(makeRoot(url, id: location.id))
+        roots.append(makeRoot(url, id: location.id, provider: provider))
         log.notice("added a folder; \(self.roots.count) managed")
         saveLocations()
         restartWatcher()
         alertMessage = nil
-        scheduleEnforce(after: 1)
+        syncPins()
+        scheduleEnforce(after: 1, scope: PassScope(folders: [url.path]), reason: "folder added")
     }
 
     /// Stops managing a granted folder and forgets the rules inside it.
     func removeLocation(_ id: UUID) {
         guard let location = (locations + brokenLocations).first(where: { $0.id == id }) else { return }
         rules = rules.filter { !CloudFiles.path($0.key, isWithin: location.path) }
+        // Saving also takes Cloudy's pins off, which needs the access that is dropped next.
         saveRules()
         dropLocation(id)
         saveLocations()
@@ -242,7 +269,7 @@ final class AppModel: ObservableObject {
         guard let index = locations.firstIndex(where: { $0.id == id }), locations[index].isHidden != hidden else { return }
         locations[index].isHidden = hidden
         saveLocations()
-        visibleRowCount = visibleNodes().count
+        visibleRowCount = panelRowCount()
         guard !hidden else { return }
         // Nothing kept its sizes up to date while it had no rows.
         func markStale(_ node: FolderNode) {
@@ -274,15 +301,15 @@ final class AppModel: ObservableObject {
 
     private func restartWatcher() {
         watcher?.stop()
-        watcher = FolderWatcher(paths: roots.map(\.path)) { [weak self] paths in
-            MainActor.assumeIsolated { self?.filesChanged(paths) }
+        watcher = FolderWatcher(paths: roots.map(\.path)) { [weak self] changes in
+            MainActor.assumeIsolated { self?.filesChanged(changes) }
         }
     }
 
     // MARK: Folder tree
 
-    private func makeRoot(_ url: URL, id: UUID) -> FolderNode {
-        let node = FolderNode(url: url, name: CloudFiles.displayName(for: url), depth: 0, locationID: id)
+    private func makeRoot(_ url: URL, id: UUID, provider: CloudProvider) -> FolderNode {
+        let node = FolderNode(url: url, name: CloudFiles.displayName(for: url), provider: provider, depth: 0, locationID: id)
         node.isExpanded = true
         loadChildren(of: node, lookAhead: true)
         return node
@@ -290,7 +317,7 @@ final class AppModel: ObservableObject {
 
     func toggle(_ node: FolderNode) {
         node.isExpanded.toggle()
-        visibleRowCount = visibleNodes().count
+        visibleRowCount = panelRowCount()
         guard node.isExpanded else { return }
         loadChildren(of: node, lookAhead: true)
     }
@@ -303,11 +330,11 @@ final class AppModel: ObservableObject {
             let urls = await lister.subfolders(of: node.url)
             let known = Dictionary(uniqueKeysWithValues: (node.children ?? []).map { ($0.id, $0) })
             let children = urls.map { url in
-                known[url.path] ?? FolderNode(url: url, name: CloudFiles.displayName(for: url), depth: node.depth + 1)
+                known[url.path] ?? FolderNode(url: url, name: CloudFiles.displayName(for: url), provider: node.provider, depth: node.depth + 1)
             }
             if children.map(\.id) != node.children?.map(\.id) {
                 node.children = children
-                visibleRowCount = visibleNodes().count
+                visibleRowCount = panelRowCount()
             }
             guard lookAhead else { return }
             for child in children where child.children == nil || child.isExpanded {
@@ -317,22 +344,39 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Every folder currently on screen (a row is on screen when the folders above it are open).
-    /// Hidden folders have no rows, so they are not measured either.
+    /// The one folder in the menu bar whose own row is left out, when that option is on: the panel
+    /// then lists what is inside it. Nil while it has no subfolders to list, so it never shows nothing.
+    var flattenedRoot: FolderNode? {
+        guard hidesSingleRoot else { return nil }
+        let shown = panelRoots
+        guard shown.count == 1, let root = shown.first, root.children?.isEmpty == false else { return nil }
+        return root
+    }
+
+    /// Every folder the panel is showing or summing: a folder counts when the folders above it are
+    /// open. Hidden folders are left out, so they are not measured either. A folder whose row is left
+    /// out by `flattenedRoot` still counts: its files are in the total and its subfolders are listed.
     private func visibleNodes() -> [FolderNode] {
+        let flattened = flattenedRoot
         var result: [FolderNode] = []
         func visit(_ node: FolderNode) {
             result.append(node)
-            guard node.isExpanded else { return }
+            guard node.isExpanded || node === flattened else { return }
             node.children?.forEach(visit)
         }
         panelRoots.forEach(visit)
         return result
     }
 
+    /// Rows the panel draws, which is one fewer than `visibleNodes` while a folder's own row is left out.
+    private func panelRowCount() -> Int {
+        visibleNodes().count - (flattenedRoot == nil ? 0 : 1)
+    }
+
     func panelDidAppear() {
         panelVisible = true
-        for node in visibleNodes() where node.isExpanded {
+        let flattened = flattenedRoot
+        for node in visibleNodes() where node.isExpanded || node === flattened {
             loadChildren(of: node, lookAhead: true)
         }
         refreshStats()
@@ -345,7 +389,8 @@ final class AppModel: ObservableObject {
     // MARK: Sizes
 
     func refreshStats() {
-        for node in visibleNodes() where node.needsMeasure { measure(node) }
+        let now = Date()
+        for node in visibleNodes() where node.needsMeasure && node.measureAgainAfter <= now { measure(node) }
     }
 
     private func measure(_ node: FolderNode) {
@@ -354,15 +399,18 @@ final class AppModel: ObservableObject {
         node.needsMeasure = false
         node.isMeasuring = true
         let id = node.id
-        measureTasks[id] = Task { [weak self] in
+        let started = Date()
+        measureTasks[id] = Task(priority: .utility) { [weak self] in
             // A granted folder only counts its own files here; its subfolders are added from their rows.
             let stats = await self?.measurer.measure(node.url, recursive: !node.isRoot) ?? FolderStats()
             guard let self else { return }
             measureTasks[id] = nil
             node.isMeasuring = false
+            // A folder that takes a while to add up isn't added up again for every file that changes in it.
+            node.measureAgainAfter = Date().addingTimeInterval(Date().timeIntervalSince(started) * 20)
             if node.isRoot { node.looseStats = stats } else { node.stats = stats }
             updateRootTotals()
-            if node.needsMeasure, panelVisible { measure(node) }
+            if node.needsMeasure, panelVisible { scheduleStatsRefresh(after: 4) }
         }
     }
 
@@ -422,17 +470,29 @@ final class AppModel: ObservableObject {
         return .automatic
     }
 
-    func effectiveMode(for url: URL) -> SyncMode { rules[url.path] ?? inheritedMode(for: url) }
+    func provider(for path: String) -> CloudProvider? {
+        roots.first { CloudFiles.path(path, isWithin: $0.path) }?.provider
+    }
+
+    func effectiveMode(for url: URL) -> SyncMode {
+        let mode = rules[url.path] ?? inheritedMode(for: url)
+        return provider(for: url.path)?.supports(mode) == true ? mode : .automatic
+    }
 
     func setMode(_ mode: SyncMode, for url: URL) {
         let path = url.path
-        guard mode != effectiveMode(for: url) else { return }
+        guard let provider = provider(for: path) else { return }
+        guard provider.supports(mode) else {
+            alertMessage = "Use Finder to change this folder’s availability in \(provider.name)."
+            return
+        }
+        guard mode != (rules[path] ?? inheritedMode(for: url)) else { return }
         rules[path] = mode
         pruneRules()
         saveRules()
         switch mode {
-        case .cloudOnly: scheduleEnforce(after: 0.3, immediate: [path])
-        case .keep: scheduleEnforce(after: 0.3)
+        case .cloudOnly: scheduleEnforce(after: 0.3, scope: PassScope(folders: [path]), reason: "setting changed", immediate: [path])
+        case .keep: scheduleEnforce(after: 0.3, scope: PassScope(folders: [path]), reason: "setting changed")
         case .automatic: break
         }
     }
@@ -441,7 +501,7 @@ final class AppModel: ObservableObject {
         rules[path] = nil
         pruneRules()
         saveRules()
-        scheduleEnforce(after: 0.5)
+        scheduleEnforce(after: 0.5, scope: PassScope(folders: [path]), reason: "setting changed")
     }
 
     /// Drops rules that say the same as the folder above them.
@@ -453,6 +513,29 @@ final class AppModel: ObservableObject {
 
     private func saveRules() {
         defaults.set(rules.mapValues(\.rawValue), forKey: Keys.rules)
+        syncPins()
+    }
+
+    /// Sets Finder's Keep Downloaded on iCloud folders that should stay, so macOS doesn't remove their
+    /// files to begin with, and takes it off again when the setting changes. A pin the person set in
+    /// Finder is never removed.
+    private func syncPins() {
+        guard !isDemo else { return }
+        let keep = activeRules.filter { $0.value == .keep && provider(for: $0.key) == .iCloud }.map(\.key)
+        let wanted = FolderPin.targets(keep: keep, rules: rules, drive: CloudFiles.iCloudDrive.path) {
+            (try? FileManager.default.contentsOfDirectory(atPath: $0)) ?? []
+        }
+        let before = Set(defaults.stringArray(forKey: Keys.pinned) ?? [])
+        var ours = before
+        // A folder that can't be reached now keeps its entry, to be tidied up when it can.
+        for path in before.subtracting(wanted) where provider(for: path) != nil {
+            FolderPin.clear(path)
+            ours.remove(path)
+        }
+        for path in wanted where !FolderPin.isSet(path) && FolderPin.set(path) { ours.insert(path) }
+        guard ours != before else { return }
+        defaults.set(ours.sorted(), forKey: Keys.pinned)
+        log.notice("pinned \(ours.count) iCloud items")
     }
 
     /// "iCloud Drive/Photos/2021" for a path inside a granted folder.
@@ -463,17 +546,34 @@ final class AppModel: ObservableObject {
         return CloudFiles.tildePath(path)
     }
 
-    var activeRuleCount: Int { rules.values.filter { $0 != .automatic }.count }
+    private var activeRules: [String: SyncMode] {
+        rules.filter { path, mode in mode != .automatic && provider(for: path)?.supports(mode) == true }
+    }
+
+    var activeRuleCount: Int { activeRules.count }
 
     // MARK: Enforcing
 
-    /// Runs a pass now, removing downloads even if their delay hasn't run out.
+    /// Checks everything now, trying again what failed and removing downloads even if their delay hasn't run out.
     func applyNow() {
-        scheduleEnforce(after: 0, immediate: Set(rules.filter { $0.value == .cloudOnly }.keys))
+        scheduleEnforce(
+            after: 0, scope: PassScope(isEverything: true, retries: true), reason: "apply now",
+            immediate: Set(activeRules.filter { $0.value == .cloudOnly }.keys)
+        )
     }
 
-    /// Asks for a pass `delay` seconds from now. An earlier pass already on the way is kept.
-    func scheduleEnforce(after delay: TimeInterval, immediate: Set<String> = []) {
+    private func checkEverythingIfDue() {
+        guard Date().timeIntervalSince(lastFullCheck) > 86_400 else { return }
+        scheduleEnforce(after: 0, scope: .everything, reason: "daily")
+    }
+
+    /// Asks for a pass over `scope` `delay` seconds from now. What is outstanding from earlier passes is
+    /// always looked at too. An earlier pass already on the way is kept, and takes this scope along.
+    private func scheduleEnforce(
+        after delay: TimeInterval, scope: PassScope = PassScope(), reason: String, immediate: Set<String> = []
+    ) {
+        pendingScope.formUnion(scope)
+        pendingReasons.insert(reason)
         for path in immediate { immediateUntil[path] = Date().addingTimeInterval(600) }
         let fireDate = Date().addingTimeInterval(delay)
         if enforceTimer != nil, let scheduled = enforceFireDate, scheduled <= fireDate { return }
@@ -485,37 +585,49 @@ final class AppModel: ObservableObject {
             enforceTimer = nil
             enforceFireDate = nil
             // Its own task, so scheduling the next pass can't cancel this one half way.
-            Task { await self.runEnforce() }
+            Task(priority: .utility) { await self.runEnforce() }
         }
     }
 
     private func runEnforce() async {
+        // A pass that is running schedules the next one when it ends.
+        guard !isEnforcing else { return }
+        let scope = pendingScope
+        let reason = pendingReasons.sorted().joined(separator: ", ")
+        pendingScope = PassScope()
+        pendingReasons = []
         guard !isPaused, !roots.isEmpty, !isDemo else { return }
-        guard !isWorking else {
-            needsAnotherPass = true
-            return
-        }
         guard activeRuleCount > 0 else {
             lastChecked = Date()
             lastReport = EnforceReport()
             return
         }
-        isWorking = true
+        let started = Date()
+        isEnforcing = true
+        // Looking at a few files takes no time; only show it when whole folders are gone through.
+        isWorking = scope.isEverything || scope.folders.contains { rules[$0] != nil }
         immediateUntil = immediateUntil.filter { $0.value > Date() }
         let immediate = Set(immediateUntil.keys)
         let report = await enforcer.enforce(
             rules: rules, accessible: roots.map(\.path),
-            delay: TimeInterval(delayMinutes * 60), immediate: immediate
+            delay: TimeInterval(delayMinutes * 60), immediate: immediate, scope: scope
         )
+        isEnforcing = false
         isWorking = false
         lastChecked = Date()
         lastEnforceFinished = Date()
+        if scope.isEverything { lastFullCheck = Date() }
         lastReport = report
         let removed = report.entries.filter { $0.kind == .removed }.reduce(0) { $0 + $1.count }
         let fetched = report.entries.filter { $0.kind == .downloading }.reduce(0) { $0 + $1.count }
-        log.notice("pass: \(report.scannedFiles) files checked, \(removed) downloads removed (\(report.freedBytes) bytes), \(fetched) downloads requested, \(report.waitingForUpload) uploading, \(report.waitingForDelay) waiting, \(report.skippedForSpace) skipped for space, \(report.failureCount) failed")
-        for failure in report.failures.prefix(5) {
-            log.notice("failed: \(failure.path, privacy: .private) \(failure.reason, privacy: .public)")
+        let seconds = Date().timeIntervalSince(started).formatted(.number.precision(.fractionLength(1)))
+        let summary = "\(scope.isEverything ? "full check" : "check") (\(reason)): \(report.scannedFiles) files in \(seconds)s, \(removed) downloads removed (\(report.freedBytes) bytes), \(fetched) downloads requested, \(report.downloading) on their way, \(report.waitingForUpload) uploading, \(report.waitingForDelay) waiting, \(report.skippedForSpace) held for space, \(report.failureCount) failed"
+        // Checks that did nothing are only kept in the log for a short while.
+        log.log(level: scope.isEverything || removed + fetched > 0 ? .default : .info, "\(summary, privacy: .public)")
+        if scope.isEverything {
+            for failure in report.failures.prefix(5) {
+                log.notice("failed: \(failure.path, privacy: .private) \(failure.reason, privacy: .public)")
+            }
         }
 
         if !report.entries.isEmpty {
@@ -530,29 +642,33 @@ final class AppModel: ObservableObject {
         if !report.changedFolders.isEmpty { scheduleStatsRefresh(after: 3) }
 
         if report.waitingForUpload == 0 { immediateUntil = [:] }
-        if needsAnotherPass {
-            needsAnotherPass = false
-            scheduleEnforce(after: 5)
-        } else if report.waitingForUpload > 0, !immediate.isEmpty {
-            scheduleEnforce(after: 20)
-        } else if let due = report.nextDue {
-            scheduleEnforce(after: max(10, due.timeIntervalSinceNow + 2))
-        }
+        // Asked for while this pass was running.
+        if enforceTimer == nil, let reason = pendingReasons.first { scheduleEnforce(after: 5, reason: reason) }
+        if let next = report.nextCheck { scheduleEnforce(after: max(10, next.timeIntervalSinceNow + 2), reason: "follow-up") }
     }
 
-    private func filesChanged(_ paths: [String]) {
-        let ruleFolders = rules.filter { $0.value != .automatic }.map(\.key)
-        var touchesRule = false
-        for path in paths {
-            markStale(path, includingInside: false)
-            if !touchesRule, ruleFolders.contains(where: { CloudFiles.path(path, isWithin: $0) }) {
-                touchesRule = true
+    private func filesChanged(_ changes: [FileChange]) {
+        let ruleFolders = Array(activeRules.keys)
+        let upToDate = visibleNodes().filter { !$0.needsMeasure }
+        var scope = PassScope()
+        var driveChanged = false
+        for change in changes {
+            // Hidden files aren't part of the sizes shown.
+            if change.includesContents || !change.path.contains("/.") {
+                for node in upToDate where CloudFiles.path(change.path, isWithin: node.path) { node.needsMeasure = true }
             }
+            if ruleFolders.contains(where: { CloudFiles.path(change.path, isWithin: $0) }) {
+                if change.includesContents { scope.folders.insert(change.path) } else { scope.paths.insert(change.path) }
+            } else if change.includesContents, ruleFolders.contains(where: { CloudFiles.path($0, isWithin: change.path) }) {
+                scope.folders.insert(change.path)
+            }
+            if !driveChanged { driveChanged = (change.path as NSString).deletingLastPathComponent == CloudFiles.iCloudDrive.path }
         }
         if panelVisible { scheduleStatsRefresh(after: 4) }
-        // While a big download or cleanup is under way changes arrive constantly: check at most every 20 seconds.
-        if touchesRule {
-            scheduleEnforce(after: max(3, 20 - Date().timeIntervalSince(lastEnforceFinished)))
+        if driveChanged { syncPins() }
+        // Changes can arrive constantly while a lot is being downloaded: look at them at most every 20 seconds.
+        if scope != PassScope() {
+            scheduleEnforce(after: max(3, 20 - Date().timeIntervalSince(lastEnforceFinished)), scope: scope, reason: "changes")
         }
     }
 
@@ -639,7 +755,7 @@ final class AppModel: ObservableObject {
             return FolderStats(localBytes: localBytes, totalBytes: totalBytes, fileCount: files, localCount: local == total ? files : localCount)
         }
         func folder(_ parent: FolderNode, _ name: String, _ folderStats: FolderStats, mode: SyncMode? = nil) -> FolderNode {
-            let node = FolderNode(url: parent.url.appendingPathComponent(name, isDirectory: true), name: name, depth: parent.depth + 1)
+            let node = FolderNode(url: parent.url.appendingPathComponent(name, isDirectory: true), name: name, provider: parent.provider, depth: parent.depth + 1)
             node.stats = folderStats
             node.children = []
             node.needsMeasure = false
@@ -653,7 +769,7 @@ final class AppModel: ObservableObject {
         desktop.isHidden = true
         rules[desktop.path] = .keep
 
-        let root = FolderNode(url: CloudFiles.iCloudDrive, name: "iCloud Drive", depth: 0, locationID: drive.id)
+        let root = FolderNode(url: CloudFiles.iCloudDrive, name: "iCloud Drive", provider: .iCloud, depth: 0, locationID: drive.id)
         root.isExpanded = true
         root.needsMeasure = false
         let projects = folder(root, "Projects", stats(local: 12.1, total: 31.8, files: 4210))
@@ -671,14 +787,14 @@ final class AppModel: ObservableObject {
             folder(root, "Screenshots", stats(local: 1.1, total: 2.4, files: 3050)),
         ]
         root.stats = (root.children ?? []).reduce(FolderStats()) { $0 + ($1.stats ?? FolderStats()) }
-        let hiddenRoot = FolderNode(url: URL(fileURLWithPath: desktop.path, isDirectory: true), name: "Desktop", depth: 0, locationID: desktop.id)
+        let hiddenRoot = FolderNode(url: URL(fileURLWithPath: desktop.path, isDirectory: true), name: "Desktop", provider: .iCloud, depth: 0, locationID: desktop.id)
         hiddenRoot.children = []
         hiddenRoot.needsMeasure = false
 
         locations = [drive, desktop]
         brokenLocations = []
         roots = [root, hiddenRoot]
-        visibleRowCount = visibleNodes().count
+        visibleRowCount = panelRowCount()
         lastChecked = Date()
         lastReport = EnforceReport()
         alertMessage = nil
@@ -711,7 +827,10 @@ final class AppModel: ObservableObject {
         if needsSetup { return "Grant access to get started" }
         if isPaused { return "Paused" }
         if isWorking { return "Checking folders…" }
-        if activeRuleCount == 0 { return "Pick Keep Downloaded or Cloud Only on any folder" }
+        if rules.contains(where: { path, mode in provider(for: path)?.supports(mode) == false }) {
+            return "A saved choice is inactive. See Folders in Settings."
+        }
+        if activeRuleCount == 0 { return "Choose a folder’s availability in its menu" }
         guard let report = lastReport else { return "Waiting to check" }
         var parts: [String] = []
         if report.waitingForDelay > 0 {
@@ -723,6 +842,9 @@ final class AppModel: ObservableObject {
         }
         if report.waitingForUpload > 0 {
             parts.append(Format.count(report.waitingForUpload, "file", "files") + " still uploading")
+        }
+        if report.downloading > 0 {
+            parts.append("Downloading " + Format.count(report.downloading, "item", "items"))
         }
         if report.skippedForSpace > 0 {
             parts.append("Not enough free space for " + Format.count(report.skippedForSpace, "download", "downloads"))

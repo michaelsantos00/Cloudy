@@ -6,7 +6,7 @@ Everything entered in App Store Connect for the first release, kept here as the 
 ## App Information
 
 - **Name:** Cloudy: File Management
-- **Subtitle (30):** Pick what stays on your Mac
+- **Subtitle (30):** Choose what stays downloaded
 - **Bundle ID:** fm.beard.Cloudy (Mac)
 - **SKU:** Cloudy
 - **Primary category:** Utilities
@@ -22,9 +22,11 @@ Everything entered in App Store Connect for the first release, kept here as the 
 - **App Compliance (China mainland):** Security Assessment: No. AI Generated or Synthetic Content: No. Both are
   answered on the App Compliance page (no API) and a new app cannot be submitted until they are.
 - **Apple ID:** 6840383578 (https://apps.apple.com/app/id6840383578 once released)
-- **Status:** 1.0 (build 1) was submitted on 2026-11-28 and withdrawn on 2026-11-30 before review; 1.0.1 (build 2) replaced it
+- **Status:** 1.0 (build 1) and 1.0.1 (build 2) were each withdrawn before review. 1.1 (build 3) was rejected on
+  2026-12-11 under guideline 5.2.5 for "Mac" in the subtitle (it was "Pick what stays on your Mac"), and resubmitted
+  the same day with the new subtitle. Keep Apple product names (Mac, iCloud) out of the name and subtitle.
 
-## Version Information (1.0.1, the first release)
+## Version Information (1.1, the first release)
 
 **Promotional text (170):**
 Choose, folder by folder, which iCloud Drive files stay downloaded on your Mac and which live in iCloud only. Free up space without deleting or moving a single file.
@@ -59,6 +61,7 @@ SEE WHERE YOUR SPACE GOES
 MADE FOR THE MENU BAR
 • Works with iCloud Drive, plus Desktop and Documents when they are stored in iCloud
 • Hide a folder from the menu bar panel and Cloudy keeps managing it in the background
+• With only one folder in the menu bar, list what's inside it directly and leave out the folder's own row
 • Open at login, and show or hide the Dock icon
 • Control it from Shortcuts, a launcher or a script with links such as cloudy://keep, cloudy://cloud, cloudy://apply and cloudy://pause
 

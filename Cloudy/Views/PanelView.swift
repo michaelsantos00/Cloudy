@@ -35,8 +35,12 @@ struct PanelView: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(model.panelRoots) { root in
-                            FolderRow(node: root)
+                        if let root = model.flattenedRoot {
+                            FlattenedRows(root: root)
+                        } else {
+                            ForEach(model.panelRoots) { root in
+                                FolderRow(node: root)
+                            }
                         }
                     }
                     .padding(.vertical, 4)
@@ -126,10 +130,24 @@ struct PanelView: View {
     }
 }
 
+/// The folders inside the one managed folder, listed without that folder's own row
+/// (Settings ▸ Folders ▸ "Hide the top folder when there is only one").
+struct FlattenedRows: View {
+    @ObservedObject var root: FolderNode
+
+    var body: some View {
+        ForEach(root.children ?? []) { child in
+            FolderRow(node: child, indentOffset: 1)
+        }
+    }
+}
+
 /// One folder, with the folders inside it underneath when it is open.
 struct FolderRow: View {
     @EnvironmentObject private var model: AppModel
     @ObservedObject var node: FolderNode
+    /// Levels of indentation to leave out, when the folders above this one have no rows of their own.
+    var indentOffset = 0
     @State private var hovering = false
 
     var body: some View {
@@ -168,7 +186,7 @@ struct FolderRow: View {
                 Spacer(minLength: 8)
                 ModeMenu(url: node.url, name: node.name)
             }
-            .padding(.leading, CGFloat(node.depth) * 16 + 8)
+            .padding(.leading, CGFloat(max(0, node.depth - indentOffset)) * 16 + 8)
             .padding(.trailing, 10)
             .padding(.vertical, 5)
             .background(hovering ? Color.primary.opacity(0.06) : .clear)
@@ -181,7 +199,7 @@ struct FolderRow: View {
 
             if node.isExpanded, let children = node.children {
                 ForEach(children) { child in
-                    FolderRow(node: child)
+                    FolderRow(node: child, indentOffset: indentOffset)
                 }
             }
         }
@@ -191,7 +209,7 @@ struct FolderRow: View {
         guard let stats = node.stats else { return "Measuring…" }
         if stats.fileCount == 0 { return "Empty" }
         let total = Format.bytes(stats.totalBytes)
-        if stats.localCount == 0 { return "\(total), all in iCloud" }
+        if stats.localCount == 0 { return "\(total), all online" }
         if stats.localCount == stats.fileCount { return "\(total), all on this Mac" }
         return "\(Format.bytes(stats.localBytes)) of \(total) on this Mac"
     }
@@ -204,32 +222,46 @@ struct ModeMenu: View {
     let name: String
 
     var body: some View {
-        let explicit = model.explicitMode(for: url)
-        let mode = explicit ?? model.inheritedMode(for: url)
-        Menu {
-            Picker("Files in “\(name)”", selection: Binding(
-                get: { mode },
-                set: { model.setMode($0, for: url) }
-            )) {
-                ForEach(SyncMode.allCases) { choice in
-                    Label(choice.title, systemImage: choice.symbol).tag(choice)
+        let provider = model.provider(for: url.path) ?? .finder("Cloud storage")
+        if provider.supports(.keep) {
+            let mode = model.effectiveMode(for: url)
+            Menu {
+                Picker("Files in “\(name)”", selection: Binding(
+                    get: { mode },
+                    set: { model.setMode($0, for: url) }
+                )) {
+                    ForEach(SyncMode.allCases.filter(provider.supports)) { choice in
+                        Label(choice.title, systemImage: choice.symbol).tag(choice)
+                    }
                 }
+                .pickerStyle(.inline)
+                if model.explicitMode(for: url) == nil, mode != .automatic {
+                    Text("Follows the folder above")
+                }
+                if !provider.supports(.cloudOnly) {
+                    Divider()
+                    Button("Manage in Finder…", action: showInFinder)
+                    Text("Use Synology Drive in Finder to free up space.")
+                }
+            } label: {
+                Label(mode.shortTitle, systemImage: mode.symbol)
+                    .labelStyle(.titleAndIcon)
+                    .font(.callout)
             }
-            .pickerStyle(.inline)
-            if explicit == nil, mode != .automatic {
-                Text("Follows the folder above")
-            }
-        } label: {
-            Label(mode.shortTitle, systemImage: mode.symbol)
-                .labelStyle(.titleAndIcon)
-                .font(.callout)
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .tint(mode.tint)
+            .opacity(model.explicitMode(for: url) == nil && mode != .automatic ? 0.6 : 1)
+            .help(mode.explanation)
+        } else {
+            Button("Manage in Finder…", action: showInFinder)
+                .controlSize(.small)
+                .help("Select this folder in Finder to use its provider’s availability controls.")
         }
-        .menuStyle(.borderlessButton)
-        .fixedSize()
-        .tint(mode.tint)
-        // A folder that only follows the one above is shown fainter than one set directly.
-        .opacity(explicit == nil && mode != .automatic ? 0.6 : 1)
-        .help(mode.explanation)
+    }
+
+    private func showInFinder() {
+        NSWorkspace.shared.activateFileViewerSelecting([url])
     }
 }
 
@@ -269,11 +301,11 @@ struct WelcomeView: View {
             Text("Choose what stays on this Mac")
                 .font(compact ? .title3.weight(.semibold) : .title2.weight(.semibold))
             VStack(alignment: .leading, spacing: 10) {
-                point(SyncMode.keep, "Keep Downloaded", "Always on this Mac and ready offline.")
-                point(SyncMode.cloudOnly, "Cloud Only", "Stays in iCloud. Downloads are removed to save space.")
-                point(SyncMode.automatic, "Automatic", "macOS decides, as it does today.")
+                point(SyncMode.keep, "Keep Downloaded", "Cloudy fetches missing downloads in iCloud Drive and Synology Drive.")
+                point(SyncMode.cloudOnly, "Cloud Only", "Cloudy frees space in iCloud Drive after files finish uploading.")
+                point(SyncMode.automatic, "Automatic", "Your cloud provider manages downloads.")
             }
-            Button("Choose iCloud Drive…") { model.chooseLocation() }
+            Button("Choose a Cloud Folder…") { model.chooseLocation() }
                 .controlSize(.large)
                 .buttonStyle(.borderedProminent)
             Text("Cloudy never deletes files. A Cloud Only file still shows in Finder and downloads when you open it.")

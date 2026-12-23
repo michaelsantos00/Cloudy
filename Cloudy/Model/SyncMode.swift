@@ -37,8 +37,8 @@ enum SyncMode: String, Codable, CaseIterable, Identifiable, Sendable {
 
     var explanation: String {
         switch self {
-        case .automatic: "macOS decides what stays on this Mac."
-        case .keep: "Always on this Mac, even offline."
+        case .automatic: "Your provider manages downloads."
+        case .keep: "Cloudy requests missing files again so they are available offline."
         case .cloudOnly: "Stored in iCloud; downloads are removed."
         }
     }
