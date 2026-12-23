@@ -167,6 +167,14 @@ struct FolderSettings: View {
                 Text("iCloud Drive supports both modes. Synology Drive supports Keep Downloaded. Use Finder for other providers’ availability controls.")
             }
 
+            Section {
+                Toggle("Hide the top folder when there is only one", isOn: $model.hidesSingleRoot)
+            } header: {
+                Text("Menu bar")
+            } footer: {
+                Text("With a single folder in the menu bar, Cloudy lists what’s inside it and leaves out the folder’s own row. Its setting stays here, in the list above.")
+            }
+
             Section("Your choices") {
                 let entries = model.rules.sorted { $0.key.localizedStandardCompare($1.key) == .orderedAscending }
                 if entries.isEmpty {

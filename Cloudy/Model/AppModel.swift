@@ -16,7 +16,7 @@ final class AppModel: ObservableObject {
     /// Locations whose saved access no longer works (folder moved, permission reset).
     @Published private(set) var brokenLocations: [Location] = []
     @Published private(set) var roots: [FolderNode] = [] {
-        didSet { visibleRowCount = visibleNodes().count }
+        didSet { visibleRowCount = panelRowCount() }
     }
     /// Rows currently shown in the panel, which sizes itself to fit them.
     @Published private(set) var visibleRowCount = 0
@@ -43,6 +43,14 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// With one folder in the menu bar, list what is inside it and leave out the folder's own row.
+    @Published var hidesSingleRoot: Bool {
+        didSet {
+            defaults.set(hidesSingleRoot, forKey: Keys.hidesSingleRoot)
+            visibleRowCount = panelRowCount()
+        }
+    }
+
     static let delayChoices: [(minutes: Int, title: String)] = [
         (0, "Right away"), (5, "After 5 minutes"), (60, "After 1 hour"), (1440, "After 1 day"),
     ]
@@ -57,6 +65,7 @@ final class AppModel: ObservableObject {
         static let freed = "totalFreed"
         static let activity = "activity"
         static let welcomed = "welcomed"
+        static let hidesSingleRoot = "hideSingleFolderRow"
     }
 
     private let defaults = UserDefaults.standard
@@ -89,6 +98,7 @@ final class AppModel: ObservableObject {
     private init() {
         isPaused = defaults.bool(forKey: Keys.paused)
         delayMinutes = defaults.object(forKey: Keys.delay) as? Int ?? 60
+        hidesSingleRoot = defaults.bool(forKey: Keys.hidesSingleRoot)
         totalFreed = (defaults.object(forKey: Keys.freed) as? NSNumber)?.int64Value ?? 0
         if let stored = defaults.dictionary(forKey: Keys.rules) as? [String: String] {
             rules = stored.compactMapValues(SyncMode.init(rawValue:))
@@ -151,7 +161,7 @@ final class AppModel: ObservableObject {
         }
         locations = working
         brokenLocations = broken
-        visibleRowCount = visibleNodes().count
+        visibleRowCount = panelRowCount()
         log.notice("restored \(working.count) folders (\(working.filter(\.isHidden).count) hidden), \(broken.count) without access")
         restartWatcher()
     }
@@ -247,7 +257,7 @@ final class AppModel: ObservableObject {
         guard let index = locations.firstIndex(where: { $0.id == id }), locations[index].isHidden != hidden else { return }
         locations[index].isHidden = hidden
         saveLocations()
-        visibleRowCount = visibleNodes().count
+        visibleRowCount = panelRowCount()
         guard !hidden else { return }
         // Nothing kept its sizes up to date while it had no rows.
         func markStale(_ node: FolderNode) {
@@ -295,7 +305,7 @@ final class AppModel: ObservableObject {
 
     func toggle(_ node: FolderNode) {
         node.isExpanded.toggle()
-        visibleRowCount = visibleNodes().count
+        visibleRowCount = panelRowCount()
         guard node.isExpanded else { return }
         loadChildren(of: node, lookAhead: true)
     }
@@ -312,7 +322,7 @@ final class AppModel: ObservableObject {
             }
             if children.map(\.id) != node.children?.map(\.id) {
                 node.children = children
-                visibleRowCount = visibleNodes().count
+                visibleRowCount = panelRowCount()
             }
             guard lookAhead else { return }
             for child in children where child.children == nil || child.isExpanded {
@@ -322,22 +332,39 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Every folder currently on screen (a row is on screen when the folders above it are open).
-    /// Hidden folders have no rows, so they are not measured either.
+    /// The one folder in the menu bar whose own row is left out, when that option is on: the panel
+    /// then lists what is inside it. Nil while it has no subfolders to list, so it never shows nothing.
+    var flattenedRoot: FolderNode? {
+        guard hidesSingleRoot else { return nil }
+        let shown = panelRoots
+        guard shown.count == 1, let root = shown.first, root.children?.isEmpty == false else { return nil }
+        return root
+    }
+
+    /// Every folder the panel is showing or summing: a folder counts when the folders above it are
+    /// open. Hidden folders are left out, so they are not measured either. A folder whose row is left
+    /// out by `flattenedRoot` still counts: its files are in the total and its subfolders are listed.
     private func visibleNodes() -> [FolderNode] {
+        let flattened = flattenedRoot
         var result: [FolderNode] = []
         func visit(_ node: FolderNode) {
             result.append(node)
-            guard node.isExpanded else { return }
+            guard node.isExpanded || node === flattened else { return }
             node.children?.forEach(visit)
         }
         panelRoots.forEach(visit)
         return result
     }
 
+    /// Rows the panel draws, which is one fewer than `visibleNodes` while a folder's own row is left out.
+    private func panelRowCount() -> Int {
+        visibleNodes().count - (flattenedRoot == nil ? 0 : 1)
+    }
+
     func panelDidAppear() {
         panelVisible = true
-        for node in visibleNodes() where node.isExpanded {
+        let flattened = flattenedRoot
+        for node in visibleNodes() where node.isExpanded || node === flattened {
             loadChildren(of: node, lookAhead: true)
         }
         refreshStats()
@@ -699,7 +726,7 @@ final class AppModel: ObservableObject {
         locations = [drive, desktop]
         brokenLocations = []
         roots = [root, hiddenRoot]
-        visibleRowCount = visibleNodes().count
+        visibleRowCount = panelRowCount()
         lastChecked = Date()
         lastReport = EnforceReport()
         alertMessage = nil

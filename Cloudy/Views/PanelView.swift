@@ -35,8 +35,12 @@ struct PanelView: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(model.panelRoots) { root in
-                            FolderRow(node: root)
+                        if let root = model.flattenedRoot {
+                            FlattenedRows(root: root)
+                        } else {
+                            ForEach(model.panelRoots) { root in
+                                FolderRow(node: root)
+                            }
                         }
                     }
                     .padding(.vertical, 4)
@@ -126,10 +130,24 @@ struct PanelView: View {
     }
 }
 
+/// The folders inside the one managed folder, listed without that folder's own row
+/// (Settings ▸ Folders ▸ "Hide the top folder when there is only one").
+struct FlattenedRows: View {
+    @ObservedObject var root: FolderNode
+
+    var body: some View {
+        ForEach(root.children ?? []) { child in
+            FolderRow(node: child, indentOffset: 1)
+        }
+    }
+}
+
 /// One folder, with the folders inside it underneath when it is open.
 struct FolderRow: View {
     @EnvironmentObject private var model: AppModel
     @ObservedObject var node: FolderNode
+    /// Levels of indentation to leave out, when the folders above this one have no rows of their own.
+    var indentOffset = 0
     @State private var hovering = false
 
     var body: some View {
@@ -168,7 +186,7 @@ struct FolderRow: View {
                 Spacer(minLength: 8)
                 ModeMenu(url: node.url, name: node.name)
             }
-            .padding(.leading, CGFloat(node.depth) * 16 + 8)
+            .padding(.leading, CGFloat(max(0, node.depth - indentOffset)) * 16 + 8)
             .padding(.trailing, 10)
             .padding(.vertical, 5)
             .background(hovering ? Color.primary.opacity(0.06) : .clear)
@@ -181,7 +199,7 @@ struct FolderRow: View {
 
             if node.isExpanded, let children = node.children {
                 ForEach(children) { child in
-                    FolderRow(node: child)
+                    FolderRow(node: child, indentOffset: indentOffset)
                 }
             }
         }

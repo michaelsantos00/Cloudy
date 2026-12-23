@@ -19,6 +19,9 @@ subfolder and the other way round. Cloudy never deletes or moves files. It only 
 A managed folder can be hidden from the menu bar panel (Settings ▸ Folders ▸ Show in menu bar, or right-click it in
 the panel). It is still managed in the background, and its own mode is set from the same row in Settings.
 
+With only one folder in the menu bar, Settings ▸ Folders ▸ Hide the top folder when there is only one lists what is
+inside it directly, without the folder's own row (off by default).
+
 Cloudy shows a Dock icon as well as its menu bar icon; clicking it opens Settings. Settings ▸ General ▸ Hide Dock
 icon turns it off, after a quit and reopen that the app offers to do itself.
 
